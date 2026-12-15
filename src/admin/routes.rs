@@ -1312,11 +1312,15 @@ struct SmtpDetailPayload {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
-    label: String,
+    label: Option<String>,
     #[serde(default)]
-    hostname: String,
+    hostname: Option<String>,
     username: String,
     password: String,
+}
+
+fn optional_trimmed(value: Option<String>) -> String {
+    value.unwrap_or_default().trim().to_string()
 }
 
 fn add_smtp_detail(state: &Arc<AppState>, request: &Request) -> Response {
@@ -1332,10 +1336,12 @@ fn add_smtp_detail(state: &Arc<AppState>, request: &Request) -> Response {
     }
 
     let config = state.config();
+    let label = optional_trimmed(payload.label.clone());
+    let hostname = optional_trimmed(payload.hostname.clone());
     let base_id = if let Some(id) = payload.id.filter(|s| !s.trim().is_empty()) {
         slug_clean(&id)
-    } else if !payload.label.trim().is_empty() {
-        slug_clean(&payload.label)
+    } else if !label.is_empty() {
+        slug_clean(&label)
     } else {
         slug_clean(&payload.username)
     };
@@ -1348,8 +1354,8 @@ fn add_smtp_detail(state: &Arc<AppState>, request: &Request) -> Response {
 
     let detail = SmtpDetail {
         id: detail_id.clone(),
-        label: payload.label.trim().to_string(),
-        hostname: payload.hostname.trim().to_string(),
+        label,
+        hostname,
         username: payload.username.trim().to_string(),
         password: payload.password.trim().to_string(),
     };
@@ -1392,8 +1398,8 @@ fn update_smtp_detail(state: &Arc<AppState>, request: &Request, id: &str) -> Res
     let target_id = id.to_string();
     let updated = SmtpDetail {
         id: target_id.clone(),
-        label: payload.label.trim().to_string(),
-        hostname: payload.hostname.trim().to_string(),
+        label: optional_trimmed(payload.label.clone()),
+        hostname: optional_trimmed(payload.hostname.clone()),
         username: payload.username.trim().to_string(),
         password,
     };
