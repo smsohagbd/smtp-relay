@@ -180,6 +180,11 @@ pub struct RoutingConfig {
     pub max_attempts_per_message: usize,
     /// Force specific recipient domains onto specific relays.
     pub domain_overrides: Vec<DomainOverride>,
+    /// Address-specific relay groups (Gmail / Yahoo / Outlook). Relays listed
+    /// in any group are excluded from the general rotation pool and only send
+    /// to addresses of the matching provider. A provider with no group falls
+    /// back to the general pool.
+    pub provider_groups: ProviderGroups,
 }
 
 impl Default for RoutingConfig {
@@ -190,6 +195,45 @@ impl Default for RoutingConfig {
             fallback_on_failure: true,
             max_attempts_per_message: 3,
             domain_overrides: Vec::new(),
+            provider_groups: ProviderGroups::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderGroups {
+    pub gmail: Vec<String>,
+    pub yahoo: Vec<String>,
+    pub outlook: Vec<String>,
+}
+
+impl ProviderGroups {
+    pub fn for_provider(&self, provider: &str) -> &[String] {
+        match provider {
+            crate::provider::GMAIL => &self.gmail,
+            crate::provider::YAHOO => &self.yahoo,
+            crate::provider::OUTLOOK => &self.outlook,
+            _ => &[],
+        }
+    }
+
+    pub fn contains_relay(&self, id: &str) -> bool {
+        self.gmail.iter().any(|entry| entry == id)
+            || self.yahoo.iter().any(|entry| entry == id)
+            || self.outlook.iter().any(|entry| entry == id)
+    }
+
+    pub fn normalize(&mut self) {
+        for list in [&mut self.gmail, &mut self.yahoo, &mut self.outlook] {
+            let mut cleaned = Vec::new();
+            for id in list.drain(..) {
+                let id = id.trim().to_string();
+                if !id.is_empty() && !cleaned.iter().any(|existing| existing == &id) {
+                    cleaned.push(id);
+                }
+            }
+            *list = cleaned;
         }
     }
 }
@@ -1521,6 +1565,20 @@ impl Config {
             }
         }
 
+        for (provider, ids) in [
+            ("gmail", &self.routing.provider_groups.gmail),
+            ("yahoo", &self.routing.provider_groups.yahoo),
+            ("outlook", &self.routing.provider_groups.outlook),
+        ] {
+            for id in ids {
+                if !seen_ids.contains_key(id) {
+                    return Err(invalid(format!(
+                        "routing.provider_groups.{provider} references unknown relay `{id}`"
+                    )));
+                }
+            }
+        }
+
         if self.queue.enabled {
             if self.queue.workers == 0 {
                 return Err(invalid("queue.workers must be at least 1".to_string()));
@@ -1686,6 +1744,14 @@ mod tests {
             relay_ids: vec!["missing".to_string()],
         });
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn unknown_provider_group_target_is_rejected() {
+        let mut config = base_config();
+        config.routing.provider_groups.gmail.push("missing".to_string());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("provider_groups.gmail"), "{err}");
     }
 
     #[test]

@@ -289,6 +289,7 @@
       <button data-tab="messages" class="active">Recent messages</button>
       <button data-tab="queue">Retry queue</button>
       <button data-tab="smtp-details">SMTP Details</button>
+      <button data-tab="provider-groups">Provider groups</button>
       <button data-tab="rotation">Content rotation</button>
       <button data-tab="validation">Address check</button>
       <button data-tab="config">Configuration</button>
@@ -353,6 +354,28 @@
         </p>
         <div id="rotation-templates"></div>
         <div class="err" id="rotation-error" style="margin-top:8px"></div>
+      </div>
+    </div>
+
+    <div class="panel hidden" id="tab-provider-groups">
+      <div class="panel-head">
+        <strong>Provider groups (address-specific SMTP)</strong>
+        <span class="sub" style="color:var(--muted);font-size:12px">Relays in a group leave the general rotation pool</span>
+        <div class="spacer"></div>
+        <button class="primary" id="btn-save-provider-groups">Save</button>
+      </div>
+      <div class="panel-body">
+        <p style="color:var(--muted);margin:0 0 12px;font-size:12.5px">
+          Choose which SMTP providers send to <strong>Gmail / Google Workspace</strong>,
+          <strong>Yahoo / AOL</strong> and <strong>Outlook / Hotmail / Office 365</strong>
+          recipients. A relay can belong to more than one group. Relays listed here are
+          excluded from the normal rotation pool and only used for their group; a provider
+          with no relays falls back to the normal rotation pool. Custom domains are learned
+          from MX records during Address check.
+        </p>
+        <div id="provider-groups-editor"></div>
+        <div id="provider-groups-learned" style="margin-top:14px"></div>
+        <div class="err" id="provider-groups-error" style="margin-top:8px"></div>
       </div>
     </div>
 
@@ -505,7 +528,7 @@
           <select id="relay-smtp-detail">
             <option value="">None / Any (General Rotation Pool)</option>
           </select>
-          <span style="font-size:11.5px;color:var(--muted)">Select which SMTP details profile routes to this provider (shows Label and Hostname).</span>
+          <span style="font-size:11.5px;color:var(--muted)">Optional. Leave as None / Any for a regular SMTP provider in the general rotation pool. Only select a profile when this provider should be dedicated to a specific inbound hostname/username.</span>
         </div>
         <div class="row" style="grid-column:1/-1">
           <span>Rotation Pool</span>
@@ -646,9 +669,9 @@
         <span style="font-size:11.5px;color:var(--muted)">An optional label to identify this SMTP profile in the server dropdown.</span>
       </div>
       <div class="row">
-        <span>Hostname (optional)</span>
+        <span>Hostname / specific domain (optional)</span>
         <input type="text" id="smtp-detail-hostname" placeholder="e.g. smtp.yourdomain.com or leave blank">
-        <span style="font-size:11.5px;color:var(--muted)">Optional. You can connect using server IP or any subdomain. Leave blank if not needed.</span>
+        <span style="font-size:11.5px;color:var(--muted)">Optional. Leave blank to use this as a regular SMTP profile without any hostname restriction.</span>
       </div>
       <div class="grid-2">
         <div class="row">
@@ -791,6 +814,7 @@ let validationServers = [];
 let yahooEndpoints = [];
 let yahooConcurrency = 5;
 let validationDrawn = false;
+let providerGroupsWritable = true;
 let inboundMimeText = "";
 
 function validationCardValue(counters, validation) {
@@ -1173,6 +1197,8 @@ async function loadTab(reason) {
   } else if (currentTab === "validation") {
     if (validationDrawn) return;
     await loadValidation();
+  } else if (currentTab === "provider-groups") {
+    await loadProviderGroups();
   } else if (currentTab === "config") {
     if (reason === "refresh" && document.activeElement === $("config-json")) return;
     const payload = await api("/api/config");
@@ -1198,7 +1224,7 @@ async function refreshAll(force) {
   refreshing = true;
   try {
     const jobs = [loadStatus(), loadRelays(), loadSmtpDetails()];
-    if (currentTab !== "rotation" && currentTab !== "validation" && currentTab !== "smtp-details") jobs.push(loadTab("refresh"));
+    if (currentTab !== "rotation" && currentTab !== "validation" && currentTab !== "smtp-details" && currentTab !== "provider-groups") jobs.push(loadTab("refresh"));
     await Promise.all(jobs);
   } catch (error) {
     toast(error.message, "bad");
@@ -1501,6 +1527,89 @@ $("btn-save-rotation").onclick = async () => {
     await loadRotation();
   } catch (error) {
     $("rotation-error").textContent = error.message;
+    toast(error.message, "bad");
+  }
+};
+
+// --- provider groups ---------------------------------------------------------
+let providerGroupsState = { groups: { gmail: [], yahoo: [], outlook: [] }, relays: [], learned: {} };
+
+function renderProviderGroups() {
+  const editor = $("provider-groups-editor");
+  if (!editor) return;
+  const groups = providerGroupsState.groups || { gmail: [], yahoo: [], outlook: [] };
+  const relays = providerGroupsState.relays || [];
+  const defs = [
+    { key: "gmail", title: "Gmail / Google Workspace" },
+    { key: "yahoo", title: "Yahoo / AOL" },
+    { key: "outlook", title: "Outlook / Hotmail / Office 365" },
+  ];
+  editor.innerHTML = defs.map((def) => {
+    const selected = new Set(groups[def.key] || []);
+    const options = relays.length
+      ? relays.map((relay) => {
+          const checked = selected.has(relay.id) ? " checked" : "";
+          const extra = relay.smtp_detail_id ? " (dedicated detail)" : "";
+          return `<label class="inline" style="display:block;margin:4px 0;font-weight:400">
+            <input type="checkbox" data-pg-provider="${def.key}" data-pg-relay="${escapeHtml(relay.id)}"${checked}>
+            <strong>${escapeHtml(relay.id)}</strong>
+            <span class="mono" style="color:var(--muted);font-size:11.5px">${escapeHtml(relay.host)}:${relay.port}${escapeHtml(extra)}</span>
+          </label>`;
+        }).join("")
+      : '<div class="empty" style="padding:8px">Add SMTP providers first.</div>';
+    return `<div class="template-card" style="margin-bottom:12px">
+      <strong style="display:block;margin-bottom:6px">${def.title}</strong>
+      ${options}
+    </div>`;
+  }).join("");
+  $("btn-save-provider-groups").disabled = !providerGroupsWritable;
+
+  const learned = providerGroupsState.learned || {};
+  const entries = Object.entries(learned).sort((a, b) => a[0].localeCompare(b[0]));
+  const learnedBox = $("provider-groups-learned");
+  if (learnedBox) {
+    learnedBox.innerHTML = entries.length
+      ? `<strong style="display:block;margin-bottom:6px">Learned custom domains (from MX)</strong>
+         <div class="mono" style="font-size:11.5px;color:var(--muted);line-height:1.7">
+           ${entries.slice(0, 200).map(([domain, provider]) => `${escapeHtml(domain)} → ${escapeHtml(provider)}`).join("<br>")}
+         </div>`
+      : '<span style="color:var(--muted);font-size:12px">No custom provider domains learned yet. They are learned automatically during Address check.</span>';
+  }
+}
+
+async function loadProviderGroups() {
+  try {
+    const payload = await api("/api/provider-groups");
+    providerGroupsState = {
+      groups: payload.groups || { gmail: [], yahoo: [], outlook: [] },
+      relays: payload.relays || [],
+      learned: payload.learned || {},
+    };
+    providerGroupsWritable = payload.writable !== false;
+    renderProviderGroups();
+    $("provider-groups-error").textContent = "";
+  } catch (error) {
+    $("provider-groups-error").textContent = error.message;
+  }
+}
+
+$("btn-save-provider-groups").onclick = async () => {
+  $("provider-groups-error").textContent = "";
+  const groups = { gmail: [], yahoo: [], outlook: [] };
+  document.querySelectorAll("#provider-groups-editor input[data-pg-provider]").forEach((checkbox) => {
+    if (checkbox.checked) groups[checkbox.dataset.pgProvider].push(checkbox.dataset.pgRelay);
+  });
+  try {
+    const result = await api("/api/provider-groups", {
+      method: "PUT",
+      body: JSON.stringify(groups),
+    });
+    providerGroupsState.groups = result.groups || groups;
+    toast("Provider groups saved", "ok");
+    await loadProviderGroups();
+    await refreshAll(true);
+  } catch (error) {
+    $("provider-groups-error").textContent = error.message;
     toast(error.message, "bad");
   }
 };
@@ -1839,7 +1948,7 @@ $("tabs").addEventListener("click", (event) => {
   if (!button) return;
   currentTab = button.dataset.tab;
   for (const tab of $("tabs").querySelectorAll("button")) tab.classList.toggle("active", tab === button);
-  for (const name of ["messages", "queue", "smtp-details", "rotation", "validation", "config"]) $("tab-" + name).classList.toggle("hidden", name !== currentTab);
+  for (const name of ["messages", "queue", "smtp-details", "provider-groups", "rotation", "validation", "config"]) $("tab-" + name).classList.toggle("hidden", name !== currentTab);
   loadTab().catch((error) => toast(error.message, "bad"));
 });
 

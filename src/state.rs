@@ -39,6 +39,9 @@ pub struct AppState {
     lockout: AuthGuard,
     rotation_cursors: Mutex<HashMap<String, u64>>,
     inbound_dumps: Mutex<VecDeque<InboundDump>>,
+    /// Domain -> provider (`gmail` / `yahoo` / `outlook`) learned from the
+    /// MX records returned by address validation.
+    provider_domains: Mutex<HashMap<String, String>>,
 }
 
 struct InboundDump {
@@ -71,7 +74,52 @@ impl AppState {
             lockout: AuthGuard::new(),
             rotation_cursors: Mutex::new(HashMap::new()),
             inbound_dumps: Mutex::new(VecDeque::new()),
+            provider_domains: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Remembers the provider learned from an address check for this domain.
+    pub fn remember_provider_for_address(&self, address: &str, provider: &str) {
+        let domain = crate::util::address_domain(address);
+        if domain.is_empty() {
+            return;
+        }
+        let Some(provider) = crate::provider::normalize_provider_key(provider) else {
+            return;
+        };
+        let mut cache = self
+            .provider_domains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 50_000 {
+            cache.clear();
+        }
+        cache.insert(domain.to_ascii_lowercase(), provider.to_string());
+    }
+
+    /// Resolves the recipient provider from hard-coded consumer domains or
+    /// the MX-learned domain cache.
+    pub fn provider_for_address(&self, address: &str) -> Option<String> {
+        let domain = crate::util::address_domain(address);
+        if domain.is_empty() {
+            return None;
+        }
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(provider) = crate::provider::provider_from_domain(&domain) {
+            return Some(provider.to_string());
+        }
+        let cache = self
+            .provider_domains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(&domain).cloned()
+    }
+
+    pub fn learned_providers(&self) -> HashMap<String, String> {
+        self.provider_domains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn sessions(&self) -> &SessionStore {

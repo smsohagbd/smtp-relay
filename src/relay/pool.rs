@@ -142,6 +142,8 @@ pub struct RelayRuntime {
     in_flight: AtomicUsize,
     circuit: Mutex<Circuit>,
     usage: Mutex<Usage>,
+    /// Temporary pause after the upstream provider reported quota/rate limit.
+    quota_paused_until: Mutex<Option<Instant>>,
     stats: Stats,
 }
 
@@ -168,6 +170,7 @@ impl RelayRuntime {
             in_flight: AtomicUsize::new(0),
             circuit: Mutex::new(Circuit::default()),
             usage: Mutex::new(Usage::default()),
+            quota_paused_until: Mutex::new(None),
             stats: Stats::default(),
         })
     }
@@ -330,6 +333,9 @@ impl RelayRuntime {
     /// Reserving up-front (rather than counting on success) is what keeps a
     /// hard provider limit from being exceeded by concurrent deliveries.
     pub fn try_reserve_quota(&self) -> bool {
+        if self.quota_paused() {
+            return false;
+        }
         let now = Utc::now().timestamp();
         let mut usage = self.usage();
         usage.roll(now);
@@ -367,7 +373,49 @@ impl RelayRuntime {
         usage.total = usage.total.saturating_sub(1);
     }
 
+    /// Pauses the relay after the provider reported quota/rate limiting.
+    pub fn pause_quota_for(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        let mut guard = match self.quota_paused_until.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.map(|existing| deadline > existing).unwrap_or(true) {
+            *guard = Some(deadline);
+        }
+    }
+
+    pub fn quota_paused(&self) -> bool {
+        let mut guard = match self.quota_paused_until.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match *guard {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Records an upstream quota rejection without tripping the circuit
+    /// breaker, and pauses the relay until its quota window resets.
+    pub fn record_quota_rejection(&self, error: &str, pause: Duration) {
+        self.stats.deferred.fetch_add(1, Ordering::Relaxed);
+        self.stats.attempts.fetch_add(1, Ordering::Relaxed);
+        let mut circuit = self.circuit();
+        circuit.last_error = Some(crate::util::truncate(error, 400));
+        circuit.last_error_at = Some(Utc::now());
+        drop(circuit);
+        self.pause_quota_for(pause);
+    }
+
     pub fn quota_exhausted(&self) -> bool {
+        if self.quota_paused() {
+            return true;
+        }
         let now = Utc::now().timestamp();
         let mut usage = self.usage();
         usage.roll(now);
@@ -870,6 +918,7 @@ impl Pool {
                 relay.is_active()
                     && relay.config.in_rotation_pool
                     && relay.config.smtp_detail_id.is_none()
+                    && !self.routing.provider_groups.contains_relay(relay.id())
             })
             .map(|relay| relay.config.weight as u64)
             .sum();
@@ -879,7 +928,8 @@ impl Pool {
             .map(|relay| {
                 let in_pool = relay.is_active()
                     && relay.config.in_rotation_pool
-                    && relay.config.smtp_detail_id.is_none();
+                    && relay.config.smtp_detail_id.is_none()
+                    && !self.routing.provider_groups.contains_relay(relay.id());
                 let percent = if !in_pool || total == 0 {
                     0.0
                 } else {

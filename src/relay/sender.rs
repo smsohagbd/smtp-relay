@@ -215,6 +215,12 @@ fn classify(error: &SmtpError) -> DeliveryError {
         DeliveryError::transient(message)
     };
 
+    // Quota / rate-limit responses (even 5xx ones such as Gmail 5.4.5) are
+    // temporary: hold the message and pause the relay until the window resets.
+    if crate::error::looks_like_quota_error(&delivery_error.message) {
+        delivery_error.kind = crate::error::FailureKind::Transient;
+    }
+
     if let Some(code) = code {
         delivery_error = delivery_error.with_status(code);
     }

@@ -81,6 +81,15 @@ routing:
   # Force specific recipient domains onto specific relays. `*.example.com`
   # matches subdomains. Listed relays are tried in order.
   domain_overrides: []
+  # Address-specific relay groups. Relays listed in a group leave the general
+  # rotation pool and are used only for recipients of that provider. One relay
+  # can be in more than one group. An empty group falls back to the normal
+  # rotation pool. Custom domains (Google Workspace, Office 365, Yahoo
+  # Business) are learned from MX records during the Address check.
+  provider_groups:
+    gmail: []
+    yahoo: []
+    outlook: []
   # domain_overrides:
   #   - domain: "gmail.com"
   #     relay_ids: ["relay_node_1"]

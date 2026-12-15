@@ -120,6 +120,67 @@ impl DeliveryError {
     pub fn should_retry(&self) -> bool {
         self.kind.is_transient() || self.is_relay_fault()
     }
+
+    /// True when the upstream rejected the message because its sending quota
+    /// or rate limit is temporarily exhausted.
+    pub fn is_quota_error(&self) -> bool {
+        looks_like_quota_error(&self.message)
+    }
+}
+
+/// Provider quota / rate-limit replies (Gmail 5.4.5, Office 365 4.7.x,
+/// generic "rate limit exceeded" etc.) are temporary even when the SMTP
+/// status is 5xx. Treat them as a pause instead of a permanent rejection.
+pub fn looks_like_quota_error(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "quota",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "sending limit",
+        "send limit",
+        "daily limit",
+        "hourly limit",
+        "minute limit",
+        "message limit",
+        "limit exceeded",
+        "limit reached",
+        "over limit",
+        "too many messages",
+        "too many requests",
+        "too many emails",
+        "too many recipients",
+        "throttl",
+        "slow down",
+        "5.4.5",
+        "4.4.5",
+        "4.7.0",
+        "4.7.1",
+        "temporarily deferred",
+        "try again later",
+        "maximum number of",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// How long to keep a quota-blocked relay / message waiting before retrying.
+pub fn quota_retry_delay(message: &str) -> std::time::Duration {
+    let text = message.to_ascii_lowercase();
+    let now = chrono::Utc::now().timestamp();
+    let seconds = if text.contains("day") || text.contains("daily") {
+        let next = (now / 86_400 + 1) * 86_400;
+        next - now
+    } else if text.contains("hour") || text.contains("hourly") {
+        let next = (now / 3_600 + 1) * 3_600;
+        next - now
+    } else if text.contains("minute") || text.contains("per minute") {
+        let next = (now / 60 + 1) * 60;
+        next - now
+    } else {
+        900
+    };
+    std::time::Duration::from_secs((seconds as u64).clamp(5, 86_400))
 }
 
 impl fmt::Display for DeliveryError {
@@ -132,3 +193,19 @@ impl fmt::Display for DeliveryError {
 }
 
 impl std::error::Error for DeliveryError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_and_rate_limit_replies_are_recognised() {
+        assert!(looks_like_quota_error(
+            "permanent error (550): 5.4.5 Daily user sending limit exceeded"
+        ));
+        assert!(looks_like_quota_error("451 4.7.0 Too many requests, rate limit"));
+        assert!(looks_like_quota_error("421 user is over quota"));
+        assert!(!looks_like_quota_error("550 5.1.1 user unknown"));
+        assert!(!looks_like_quota_error("connection refused"));
+    }
+}

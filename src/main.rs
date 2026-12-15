@@ -14,6 +14,7 @@ mod events;
 mod logging;
 mod message;
 mod metrics;
+mod provider;
 mod queue;
 mod relay;
 mod smtp;

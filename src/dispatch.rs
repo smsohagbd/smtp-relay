@@ -55,8 +55,9 @@ pub enum AttemptOutcome {
         relay_id: String,
         response: String,
     },
-    /// Worth retrying later.
-    Deferred { error: String },
+    /// Worth retrying later. `quota` means the delay is a quota/rate limit
+    /// window: keep the message pending instead of exhausting max_attempts.
+    Deferred { error: String, quota: bool },
     /// Retrying will not help.
     Failed { error: String },
 }
@@ -123,7 +124,7 @@ pub async fn submit(state: &Arc<AppState>, inbound: InboundMessage) -> SubmitOut
             }
             // The submitting application owns the retry in direct mode, so a
             // transient failure is reported as 4xx rather than swallowed.
-            AttemptOutcome::Deferred { error } => SubmitOutcome::Rejected {
+            AttemptOutcome::Deferred { error, .. } => SubmitOutcome::Rejected {
                 code: 451,
                 enhanced: "4.4.1",
                 message: format!("upstream relay unavailable: {error}"),
@@ -138,7 +139,7 @@ pub async fn submit(state: &Arc<AppState>, inbound: InboundMessage) -> SubmitOut
             AttemptOutcome::Delivered { relay_id, response, .. } => {
                 SubmitOutcome::Delivered { relay_id, response }
             }
-            AttemptOutcome::Deferred { error } => {
+            AttemptOutcome::Deferred { error, .. } => {
                 message.last_error = Some(error);
                 schedule_retry(state, message)
             }
@@ -236,6 +237,9 @@ pub async fn attempt_delivery(
         let mut valid = Vec::new();
         let mut skipped = Vec::new();
         for check in checks {
+            if let Some(provider) = check.provider.as_deref() {
+                state.remember_provider_for_address(&check.address, provider);
+            }
             notes.push(format!("{}: {}", check.address, check.detail));
             if check.deliver {
                 state.metrics.inc(&state.metrics.counters.validation_passed);
@@ -271,15 +275,21 @@ pub async fn attempt_delivery(
     // backoff a previously failing relay may well be healthy again.
     let mut attempted: Vec<String> = Vec::new();
     let mut last_error: Option<DeliveryError> = None;
+    let mut last_error_quota = false;
     let rounds = config.routing.max_attempts_per_message.max(1);
 
     for _ in 0..rounds {
+        let recipient_provider = message
+            .recipients
+            .first()
+            .and_then(|recipient| state.provider_for_address(recipient));
         let request = RouteRequest {
             sender: &message.original_from,
             recipients: &message.recipients,
             exclude: &attempted,
             auth_user: message.auth_user.as_deref(),
             helo: &message.helo,
+            recipient_provider: recipient_provider.as_deref(),
         };
 
         let route = match selector::select(&pool, &request) {
@@ -292,7 +302,8 @@ pub async fn attempt_delivery(
                     Some(error) => format!("{} (last error: {})", no_route.message, error.message),
                     None => no_route.message,
                 };
-                return finish_deferred(state, message, reason);
+                let quota = no_route.quota_blocked || last_error_quota;
+                return finish_deferred(state, message, reason, quota);
             }
         };
 
@@ -309,6 +320,10 @@ pub async fn attempt_delivery(
                 relay = relay.id(),
                 "skipping relay: quota was consumed between selection and reservation"
             );
+            last_error = Some(DeliveryError::transient(
+                "relay is temporarily over its sending quota",
+            ));
+            last_error_quota = true;
             continue;
         }
         let _slot = relay.begin_delivery();
@@ -447,6 +462,22 @@ pub async fn attempt_delivery(
                 // The message never left, so give the send budget back.
                 relay.release_quota();
 
+                if error.is_quota_error() {
+                    let pause = crate::error::quota_retry_delay(&error.message);
+                    relay.record_quota_rejection(&error.message, pause);
+                    tracing::warn!(
+                        id = %message.id,
+                        relay = relay.id(),
+                        status = ?error.status_code,
+                        pause_seconds = pause.as_secs(),
+                        "relay quota/rate limit reached; keeping message pending: {}",
+                        error.message
+                    );
+                    last_error = Some(error);
+                    last_error_quota = true;
+                    continue;
+                }
+
                 if error.should_retry() {
                     let tripped = relay.record_deferral(&error.message, &config.health);
                     tracing::warn!(
@@ -469,6 +500,7 @@ pub async fn attempt_delivery(
                         );
                     }
                     last_error = Some(error);
+                    last_error_quota = false;
                     if !config.routing.fallback_on_failure {
                         break;
                     }
@@ -485,13 +517,14 @@ pub async fn attempt_delivery(
     let reason = last_error
         .map(|error| error.to_string())
         .unwrap_or_else(|| "no delivery attempt succeeded".to_string());
-    finish_deferred(state, message, reason)
+    finish_deferred(state, message, reason, last_error_quota)
 }
 
 fn finish_deferred(
     state: &Arc<AppState>,
     message: &QueuedMessage,
     reason: String,
+    quota: bool,
 ) -> AttemptOutcome {
     state.metrics.inc(&state.metrics.counters.messages_deferred);
     state.metrics.series.record(Sample::Deferred);
@@ -506,10 +539,11 @@ fn finish_deferred(
             "id": message.id,
             "status": "deferred",
             "attempts": message.attempts,
+            "quota_pending": quota,
             "error": error,
         }),
     );
-    AttemptOutcome::Deferred { error }
+    AttemptOutcome::Deferred { error, quota }
 }
 
 fn finish_failed(
@@ -571,11 +605,11 @@ pub async fn run_queue_worker(state: Arc<AppState>, worker: usize) {
                     json!({ "action": "completed", "id": id, "depth": state.queue.depth() }),
                 );
             }
-            AttemptOutcome::Deferred { error } => {
+            AttemptOutcome::Deferred { error, quota } => {
                 let config = state.config();
                 message.last_error = Some(error.clone());
 
-                if message.attempts >= config.queue.max_attempts {
+                if !quota && message.attempts >= config.queue.max_attempts {
                     state.queue.finish(&id);
                     // A message that ran out of retries is a failure as well as
                     // a dead letter; counting both keeps the success rate and
@@ -611,6 +645,7 @@ pub async fn run_queue_worker(state: Arc<AppState>, worker: usize) {
                         %id,
                         attempts = message.attempts,
                         retry_in_seconds = delay.as_secs(),
+                        quota_pending = quota,
                         "message deferred"
                     );
                     state.queue.requeue(message, delay);
@@ -619,6 +654,7 @@ pub async fn run_queue_worker(state: Arc<AppState>, worker: usize) {
                         json!({
                             "action": "deferred",
                             "id": id,
+                            "quota_pending": quota,
                             "retry_in_seconds": delay.as_secs(),
                             "depth": state.queue.depth(),
                         }),

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use crate::admin::http::{HandlerFuture, Reply, Request, Response};
 use crate::config::{
-    AuthConfig, Config, RelayConfig, RotationConfig, SmtpDetail, StickyMode, Strategy, TlsMode,
-    ValidationConfig, ValidationServer, YahooValidationConfig, REDACTED,
+    AuthConfig, Config, ProviderGroups, RelayConfig, RotationConfig, SmtpDetail, StickyMode,
+    Strategy, TlsMode, ValidationConfig, ValidationServer, YahooValidationConfig, REDACTED,
 };
 use crate::events::EventKind;
 use crate::metrics::{MessageStatus, RelayMetricsRow};
@@ -140,6 +140,8 @@ async fn route(state: Arc<AppState>, request: Request) -> Reply {
         ("POST", ["api", "config", "save"]) => save_config(&state).into(),
         ("GET", ["api", "rotation"]) => rotation_get(&state).into(),
         ("PUT", ["api", "rotation"]) => rotation_put(&state, &request).into(),
+        ("GET", ["api", "provider-groups"]) => provider_groups_get(&state).into(),
+        ("PUT", ["api", "provider-groups"]) => provider_groups_put(&state, &request).into(),
         ("GET", ["api", "validation"]) => validation_get(&state).into(),
         ("PUT", ["api", "validation"]) => validation_put(&state, &request).into(),
         ("POST", ["api", "validation", "test"]) => {
@@ -907,11 +909,7 @@ async fn add_relay(state: &Arc<AppState>, request: &Request) -> Response {
         apply_clone_password(&state.config(), source_id, &mut body.relay);
     }
     let mut relay = body.relay;
-    if let Some(detail_id) = &relay.smtp_detail_id {
-        if detail_id.trim().is_empty() {
-            relay.smtp_detail_id = None;
-        }
-    }
+    normalize_relay_detail(&state.config(), &mut relay);
     relay.sync_from_identity();
 
     if state.pool().contains(&relay.id) {
@@ -940,6 +938,25 @@ async fn add_relay(state: &Arc<AppState>, request: &Request) -> Response {
             list_relays(state)
         }
         Err(error) => Response::error(422, &error),
+    }
+}
+
+fn normalize_relay_detail(config: &Config, relay: &mut RelayConfig) {
+    let Some(detail_id) = relay.smtp_detail_id.as_mut() else {
+        return;
+    };
+    *detail_id = detail_id.trim().to_string();
+    if detail_id.is_empty() {
+        relay.smtp_detail_id = None;
+        return;
+    }
+    let known = config.smtp_details.iter().any(|detail| {
+        detail.id == *detail_id
+            || (!detail.label.is_empty() && detail.label == *detail_id)
+            || (!detail.hostname.is_empty() && detail.hostname.eq_ignore_ascii_case(detail_id))
+    });
+    if !known {
+        relay.smtp_detail_id = None;
     }
 }
 
@@ -1205,11 +1222,7 @@ async fn update_relay(state: &Arc<AppState>, request: &Request, id: &str) -> Res
             relay.auth = existing.auth;
         }
     }
-    if let Some(detail_id) = &relay.smtp_detail_id {
-        if detail_id.trim().is_empty() {
-            relay.smtp_detail_id = None;
-        }
-    }
+    normalize_relay_detail(&state.config(), &mut relay);
     relay.sync_from_identity();
 
     if !body.skip_test {
@@ -1283,7 +1296,7 @@ fn list_smtp_details(state: &Arc<AppState>) -> Response {
                 json!({
                     "id": d.id,
                     "label": d.label,
-                    "hostname": if d.hostname.trim().is_empty() { &config.server.hostname } else { &d.hostname },
+                    "hostname": d.hostname,
                     "username": d.username,
                     "password": REDACTED,
                     "has_password": !d.password.is_empty(),
@@ -1336,11 +1349,7 @@ fn add_smtp_detail(state: &Arc<AppState>, request: &Request) -> Response {
     let detail = SmtpDetail {
         id: detail_id.clone(),
         label: payload.label.trim().to_string(),
-        hostname: if payload.hostname.trim().is_empty() {
-            config.server.hostname.clone()
-        } else {
-            payload.hostname.trim().to_string()
-        },
+        hostname: payload.hostname.trim().to_string(),
         username: payload.username.trim().to_string(),
         password: payload.password.trim().to_string(),
     };
@@ -1384,11 +1393,7 @@ fn update_smtp_detail(state: &Arc<AppState>, request: &Request, id: &str) -> Res
     let updated = SmtpDetail {
         id: target_id.clone(),
         label: payload.label.trim().to_string(),
-        hostname: if payload.hostname.trim().is_empty() {
-            existing.hostname
-        } else {
-            payload.hostname.trim().to_string()
-        },
+        hostname: payload.hostname.trim().to_string(),
         username: payload.username.trim().to_string(),
         password,
     };
@@ -1685,6 +1690,70 @@ fn rotation_put(state: &Arc<AppState>, request: &Request) -> Response {
                     "ok": true,
                     "enabled": incoming.enabled,
                     "templates": incoming.templates,
+                }),
+            )
+        }
+        Err(error) => Response::error(422, &error),
+    }
+}
+
+fn provider_groups_get(state: &Arc<AppState>) -> Response {
+    let config = state.config();
+    let relays: Vec<Value> = state
+        .pool()
+        .snapshot()
+        .into_iter()
+        .map(|relay| {
+            json!({
+                "id": relay.id,
+                "host": relay.host,
+                "port": relay.port,
+                "active": relay.active,
+                "enabled": relay.enabled,
+                "smtp_detail_id": relay.smtp_detail_id,
+            })
+        })
+        .collect();
+    Response::json_value(
+        200,
+        &json!({
+            "groups": config.routing.provider_groups,
+            "learned": state.learned_providers(),
+            "relays": relays,
+            "providers": crate::provider::PROVIDERS,
+            "writable": config.admin.allow_config_write,
+        }),
+    )
+}
+
+fn provider_groups_put(state: &Arc<AppState>, request: &Request) -> Response {
+    if !state.config().admin.allow_config_write {
+        return Response::error(403, "admin.allow_config_write is disabled");
+    }
+    let mut incoming: ProviderGroups = match request.body_json() {
+        Ok(value) => value,
+        Err(error) => return Response::error(400, &error),
+    };
+    incoming.normalize();
+    match state.edit_config(should_persist(state, request), |config| {
+        config.routing.provider_groups = incoming.clone();
+    }) {
+        Ok(_) => {
+            tracing::info!(
+                gmail = incoming.gmail.len(),
+                yahoo = incoming.yahoo.len(),
+                outlook = incoming.outlook.len(),
+                "provider groups updated"
+            );
+            state.events.publish(
+                EventKind::Config,
+                json!({ "action": "provider_groups_updated" }),
+            );
+            Response::json_value(
+                200,
+                &json!({
+                    "ok": true,
+                    "groups": incoming,
                 }),
             )
         }

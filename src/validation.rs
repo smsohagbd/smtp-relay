@@ -68,6 +68,8 @@ pub struct RecipientCheck {
     pub address: String,
     pub deliver: bool,
     pub detail: String,
+    /// Provider inferred from the MX lookup during this probe, if any.
+    pub provider: Option<String>,
 }
 
 /// Filters `recipients` to those the configured probes will accept.
@@ -82,6 +84,8 @@ pub async fn filter_recipients(
                 address: address.clone(),
                 deliver: true,
                 detail: "validation disabled".into(),
+                provider: crate::provider::provider_from_domain(&crate::util::address_domain(address))
+                    .map(str::to_string),
             })
             .collect();
     }
@@ -126,6 +130,7 @@ async fn check_recipient(
                 } else {
                     "yahoo address but Yahoo API is off, skipped".into()
                 },
+                provider: Some(crate::provider::YAHOO.to_string()),
             };
         }
         // Yahoo API off: do not use Stalwart (it always accepts Yahoo).
@@ -137,6 +142,7 @@ async fn check_recipient(
             } else {
                 "yahoo address, Stalwart skipped (catch-all), skipped".into()
             },
+            provider: Some(crate::provider::YAHOO.to_string()),
         };
     }
 
@@ -145,6 +151,8 @@ async fn check_recipient(
             address: address.to_string(),
             deliver: true,
             detail: "no Stalwart server configured".into(),
+            provider: crate::provider::provider_from_domain(&crate::util::address_domain(address))
+                .map(str::to_string),
         };
     }
 
@@ -159,9 +167,15 @@ async fn check_recipient(
     }
 
     let mut outcomes = Vec::new();
+    let mut provider: Option<String> = None;
     for task in tasks {
         match task.await {
-            Ok(outcome) => outcomes.push(outcome),
+            Ok((outcome, learned)) => {
+                if provider.is_none() {
+                    provider = learned.map(str::to_string);
+                }
+                outcomes.push(outcome);
+            }
             Err(error) => outcomes.push(ProbeOutcome::ProbeFailed {
                 server: "join".into(),
                 reason: error.to_string(),
@@ -169,7 +183,13 @@ async fn check_recipient(
         }
     }
 
-    decide(address, &outcomes, config.allow_on_probe_error())
+    let mut check = decide(address, &outcomes, config.allow_on_probe_error());
+    if provider.is_none() {
+        provider = crate::provider::provider_from_domain(&crate::util::address_domain(address))
+            .map(str::to_string);
+    }
+    check.provider = provider;
+    check
 }
 
 /// True for yahoo.com, ymail.com, rocketmail.com, aol.com, and extra_domains.
@@ -243,6 +263,7 @@ async fn check_yahoo(
                     address: address.to_string(),
                     deliver: outcome.validated,
                     detail,
+                    provider: Some(crate::provider::YAHOO.to_string()),
                 };
             }
             Err(reason) => errors.push(format!("{}: {reason}", endpoint.id)),
@@ -257,6 +278,7 @@ async fn check_yahoo(
         } else {
             format!("yahoo API error, skipped ({joined})")
         },
+        provider: Some(crate::provider::YAHOO.to_string()),
     }
 }
 
@@ -468,6 +490,7 @@ fn decide(address: &str, outcomes: &[ProbeOutcome], allow_on_probe_error: bool) 
             address: address.to_string(),
             deliver: true,
             detail: format!("delivery test ok via `{ok}`"),
+            provider: None,
         };
     }
 
@@ -479,6 +502,7 @@ fn decide(address: &str, outcomes: &[ProbeOutcome], allow_on_probe_error: bool) 
             address: address.to_string(),
             deliver: false,
             detail: format!("invalid via `{server}`: {reason}"),
+            provider: None,
         };
     }
 
@@ -499,6 +523,7 @@ fn decide(address: &str, outcomes: &[ProbeOutcome], allow_on_probe_error: bool) 
         } else {
             format!("probe error, skipped ({reasons})")
         },
+        provider: None,
     }
 }
 
@@ -507,7 +532,7 @@ async fn probe_server(
     server: &ValidationServer,
     address: &str,
     timeout: Duration,
-) -> ProbeOutcome {
+) -> (ProbeOutcome, Option<&'static str>) {
     let url = delivery_url(&server.base_url, address, timeout.as_secs());
     let request = authorize(
         client
@@ -520,10 +545,13 @@ async fn probe_server(
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
-            return ProbeOutcome::ProbeFailed {
-                server: server.id.clone(),
-                reason: error.to_string(),
-            };
+            return (
+                ProbeOutcome::ProbeFailed {
+                    server: server.id.clone(),
+                    reason: error.to_string(),
+                },
+                None,
+            );
         }
     };
 
@@ -535,40 +563,53 @@ async fn probe_server(
             403 => "account lacks LiveDeliveryTest permission".into(),
             _ => format!("HTTP {status} {}", body.chars().take(180).collect::<String>()),
         };
-        return ProbeOutcome::ProbeFailed {
-            server: server.id.clone(),
-            reason,
-        };
+        return (
+            ProbeOutcome::ProbeFailed {
+                server: server.id.clone(),
+                reason,
+            },
+            None,
+        );
     }
 
     let mut leftover = String::new();
     let mut last_hint = String::new();
     let mut rcpt_error: Option<String> = None;
+    let mut provider: Option<&'static str> = None;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(error) => {
-                return ProbeOutcome::ProbeFailed {
-                    server: server.id.clone(),
-                    reason: error.to_string(),
-                };
+                return (
+                    ProbeOutcome::ProbeFailed {
+                        server: server.id.clone(),
+                        reason: error.to_string(),
+                    },
+                    provider,
+                );
             }
         };
         leftover.push_str(&String::from_utf8_lossy(&bytes));
         for stage in take_sse_stages(&mut leftover) {
+            if provider.is_none() {
+                provider = crate::provider::provider_from_stage(&stage);
+            }
             match classify_stage(&stage) {
                 StageClass::Acceptable => {
-                    return ProbeOutcome::Acceptable {
-                        server: server.id.clone(),
-                    };
+                    return (
+                        ProbeOutcome::Acceptable {
+                            server: server.id.clone(),
+                        },
+                        provider,
+                    );
                 }
                 StageClass::InvalidMailbox(reason) => {
                     // First MX may reject; later hosts can still accept.
                     rcpt_error = Some(reason);
                 }
                 StageClass::Done => {
-                    return finish_probe(&server.id, rcpt_error, &last_hint);
+                    return (finish_probe(&server.id, rcpt_error, &last_hint), provider);
                 }
                 StageClass::Continue => {
                     if let Some(hint) = stage_error_hint(&stage) {
@@ -579,7 +620,7 @@ async fn probe_server(
         }
     }
 
-    finish_probe(&server.id, rcpt_error, &last_hint)
+    (finish_probe(&server.id, rcpt_error, &last_hint), provider)
 }
 
 fn finish_probe(

@@ -31,6 +31,8 @@ pub struct RouteRequest<'a> {
     pub auth_user: Option<&'a str>,
     /// Inbound HELO/EHLO host.
     pub helo: &'a str,
+    /// Provider of the first recipient (`gmail` / `yahoo` / `outlook`) when known.
+    pub recipient_provider: Option<&'a str>,
 }
 
 /// The chosen relay and the rule that chose it.
@@ -54,6 +56,10 @@ impl std::fmt::Debug for Route {
 #[derive(Debug, Clone)]
 pub struct NoRouteAvailable {
     pub message: String,
+    /// True when the only thing stopping delivery is a quota / rate limit
+    /// (local quota or a temporally paused upstream), so the message should
+    /// stay pending instead of being dropped after max_attempts.
+    pub quota_blocked: bool,
 }
 
 impl std::fmt::Display for NoRouteAvailable {
@@ -67,6 +73,7 @@ pub fn select(pool: &Pool, request: &RouteRequest<'_>) -> Result<Route, NoRouteA
     if pool.is_empty() {
         return Err(NoRouteAvailable {
             message: "no relays are configured".to_string(),
+            quota_blocked: false,
         });
     }
 
@@ -110,6 +117,9 @@ pub fn select(pool: &Pool, request: &RouteRequest<'_>) -> Result<Route, NoRouteA
                 .into_iter()
                 .filter(|&pos| pool.relays()[pos].is_eligible())
                 .filter(|&pos| !request.exclude.iter().any(|id| id == pool.relays()[pos].id()))
+                .filter(|&pos| {
+                    relay_provider_allowed(pool, &pool.relays()[pos], request.recipient_provider)
+                })
                 .collect();
 
             let in_pool: Vec<usize> = eligible_linked
@@ -131,65 +141,21 @@ pub fn select(pool: &Pool, request: &RouteRequest<'_>) -> Result<Route, NoRouteA
                         if detail.label.is_empty() { &detail.hostname } else { &detail.label },
                         detail.username
                     ),
+                    quota_blocked: no_route_quota_blocked(pool, request),
                 });
             }
             (res, true)
         } else {
-            let pool_relays: Vec<usize> = pool
-                .relays()
-                .iter()
-                .enumerate()
-                .filter(|(_, relay)| relay.config.in_rotation_pool && relay.config.smtp_detail_id.is_none())
-                .filter(|(_, relay)| relay.is_eligible())
-                .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
-                .map(|(position, _)| position)
-                .collect();
-
-            if pool_relays.is_empty() {
-                (
-                    pool.relays()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, relay)| relay.is_eligible())
-                        .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
-                        .map(|(position, _)| position)
-                        .collect(),
-                    false,
-                )
-            } else {
-                (pool_relays, false)
-            }
+            (general_candidates(pool, request), false)
         }
     } else {
-        let pool_relays: Vec<usize> = pool
-            .relays()
-            .iter()
-            .enumerate()
-            .filter(|(_, relay)| relay.config.in_rotation_pool && relay.config.smtp_detail_id.is_none())
-            .filter(|(_, relay)| relay.is_eligible())
-            .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
-            .map(|(position, _)| position)
-            .collect();
-
-        if pool_relays.is_empty() {
-            (
-                pool.relays()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, relay)| relay.is_eligible())
-                    .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
-                    .map(|(position, _)| position)
-                    .collect(),
-                false,
-            )
-        } else {
-            (pool_relays, false)
-        }
+        (general_candidates(pool, request), false)
     };
 
     if candidates.is_empty() {
         return Err(NoRouteAvailable {
             message: explain_empty(pool, request),
+            quota_blocked: no_route_quota_blocked(pool, request),
         });
     }
 
@@ -219,6 +185,7 @@ pub fn select(pool: &Pool, request: &RouteRequest<'_>) -> Result<Route, NoRouteA
                         "no eligible relay for domain override `{}` and routing.fallback_on_failure is disabled",
                         rule.domain
                     ),
+                    quota_blocked: false,
                 });
             }
         }
@@ -262,6 +229,110 @@ fn route(pool: &Pool, position: usize, reason: &'static str) -> Route {
         relay: Arc::clone(&pool.relays()[position]),
         reason,
     }
+}
+
+/// True when the relay is bound to a real SMTP Details profile. Orphan ids
+/// (for example a detail removed by hand-editing config) are treated as a
+/// regular pool relay instead of disappearing from routing.
+fn relay_is_dedicated(pool: &Pool, relay: &RelayRuntime) -> bool {
+    let Some(detail_id) = relay.config.smtp_detail_id.as_deref() else {
+        return false;
+    };
+    pool.smtp_details.iter().any(|detail| {
+        detail.id == detail_id
+            || (!detail.label.is_empty() && detail.label == detail_id)
+            || (!detail.hostname.is_empty() && detail.hostname.eq_ignore_ascii_case(detail_id))
+    })
+}
+
+fn relay_provider_allowed(
+    pool: &Pool,
+    relay: &RelayRuntime,
+    recipient_provider: Option<&str>,
+) -> bool {
+    let groups = &pool.routing.provider_groups;
+    let id = relay.id();
+    let in_any = groups.contains_relay(id);
+    if !in_any {
+        return true;
+    }
+    match recipient_provider {
+        Some(provider) => groups.for_provider(provider).iter().any(|entry| entry == id),
+        None => false,
+    }
+}
+
+fn provider_group_candidates(
+    pool: &Pool,
+    provider: &str,
+    request: &RouteRequest<'_>,
+) -> Vec<usize> {
+    let ids = pool.routing.provider_groups.for_provider(provider);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    pool.relays()
+        .iter()
+        .enumerate()
+        .filter(|(_, relay)| ids.iter().any(|id| id == relay.id()))
+        .filter(|(_, relay)| relay.is_eligible())
+        .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
+        .map(|(position, _)| position)
+        .collect()
+}
+
+/// General pool candidates, honouring address-specific provider groups.
+/// Relays assigned to any provider group are never returned to a recipient
+/// that does not belong to that group.
+fn general_candidates(pool: &Pool, request: &RouteRequest<'_>) -> Vec<usize> {
+    if let Some(provider) = request.recipient_provider {
+        let grouped = provider_group_candidates(pool, provider, request);
+        if !grouped.is_empty() {
+            return grouped;
+        }
+    }
+
+    let general: Vec<usize> = pool
+        .relays()
+        .iter()
+        .enumerate()
+        .filter(|(_, relay)| {
+            relay.config.in_rotation_pool
+                && !relay_is_dedicated(pool, relay)
+                && !pool.routing.provider_groups.contains_relay(relay.id())
+        })
+        .filter(|(_, relay)| relay.is_eligible())
+        .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
+        .map(|(position, _)| position)
+        .collect();
+    if !general.is_empty() {
+        return general;
+    }
+
+    pool.relays()
+        .iter()
+        .enumerate()
+        .filter(|(_, relay)| relay.is_eligible())
+        .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
+        .filter(|(_, relay)| !pool.routing.provider_groups.contains_relay(relay.id()))
+        .map(|(position, _)| position)
+        .collect()
+}
+
+fn no_route_quota_blocked(pool: &Pool, request: &RouteRequest<'_>) -> bool {
+    let mut saw_quota = false;
+    for relay in pool.relays() {
+        if request.exclude.iter().any(|id| id == relay.id()) {
+            continue;
+        }
+        if relay.is_eligible() {
+            return false;
+        }
+        if relay.ineligible_reason() == Some("quota_reached") {
+            saw_quota = true;
+        }
+    }
+    saw_quota
 }
 
 /// Builds an operator-facing explanation of why the pool has nothing to offer.
@@ -422,6 +493,7 @@ mod tests {
             exclude,
             auth_user: None,
             helo: "",
+            recipient_provider: None,
         }
     }
 
@@ -700,6 +772,7 @@ mod tests {
                     exclude: &exclude,
                     auth_user: None,
                     helo: "",
+                    recipient_provider: None,
                 },
             )
             .unwrap();
@@ -866,6 +939,7 @@ mod tests {
             exclude: &exclude,
             auth_user: Some("user_alpha"),
             helo: "random.host",
+            recipient_provider: None,
         };
         let route = select(&pool, &req_auth).unwrap();
         assert_eq!(route.relay.id(), "relay_a");
@@ -877,9 +951,79 @@ mod tests {
             exclude: &exclude,
             auth_user: None,
             helo: "alpha.mail.test",
+            recipient_provider: None,
         };
         let route_helo = select(&pool, &req_helo).unwrap();
         assert_eq!(route_helo.relay.id(), "relay_a");
+    }
+
+    #[test]
+    fn provider_groups_route_exclusively_and_support_multiple_groups() {
+        let gmail_relay = relay("gmail_relay", 1, 100);
+        let yahoo_relay = relay("yahoo_relay", 1, 100);
+        let shared = relay("shared", 1, 100);
+        let normal = relay("normal_relay", 1, 100);
+        let routing = RoutingConfig {
+            provider_groups: crate::config::ProviderGroups {
+                gmail: vec!["gmail_relay".into(), "shared".into()],
+                yahoo: vec!["shared".into(), "yahoo_relay".into()],
+                outlook: vec![],
+            },
+            ..Default::default()
+        };
+        let pool = pool_with(vec![gmail_relay, yahoo_relay, shared, normal], routing);
+        let recipients = vec!["lead@gmail.com".to_string()];
+        let exclude: Vec<String> = Vec::new();
+
+        let gmail: std::collections::HashSet<String> = (0..20)
+            .map(|_| {
+                let req = RouteRequest {
+                    recipient_provider: Some("gmail"),
+                    ..request(&recipients, &exclude)
+                };
+                select(&pool, &req).unwrap().relay.id().to_string()
+            })
+            .collect();
+        assert!(gmail.contains("gmail_relay") || gmail.contains("shared"));
+        assert!(!gmail.contains("normal_relay"));
+        assert!(!gmail.contains("yahoo_relay"));
+
+        let yahoo: std::collections::HashSet<String> = (0..20)
+            .map(|_| {
+                let req = RouteRequest {
+                    recipient_provider: Some("yahoo"),
+                    ..request(&recipients, &exclude)
+                };
+                select(&pool, &req).unwrap().relay.id().to_string()
+            })
+            .collect();
+        assert!(yahoo.contains("yahoo_relay") || yahoo.contains("shared"));
+        assert!(!yahoo.contains("normal_relay"));
+
+        // Outlook has no group -> normal pool, never a grouped relay.
+        for _ in 0..10 {
+            let req = RouteRequest {
+                recipient_provider: Some("outlook"),
+                ..request(&recipients, &exclude)
+            };
+            assert_eq!(select(&pool, &req).unwrap().relay.id(), "normal_relay");
+        }
+        // Unknown provider -> normal pool.
+        for _ in 0..5 {
+            assert_eq!(select(&pool, &request(&recipients, &exclude)).unwrap().relay.id(), "normal_relay");
+        }
+    }
+
+    #[test]
+    fn exhausted_quota_marks_no_route_as_quota_blocked() {
+        let mut relay_a = relay("a", 1, 100);
+        relay_a.max_per_minute = Some(1);
+        let pool = pool_with(vec![relay_a], RoutingConfig::default());
+        let recipients = vec!["lead@example.org".to_string()];
+        let exclude: Vec<String> = Vec::new();
+        assert!(pool.get("a").unwrap().try_reserve_quota());
+        let err = select(&pool, &request(&recipients, &exclude)).unwrap_err();
+        assert!(err.quota_blocked);
     }
 
     #[test]
