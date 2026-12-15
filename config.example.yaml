@@ -85,11 +85,16 @@ routing:
   # rotation pool and are used only for recipients of that provider. One relay
   # can be in more than one group. An empty group falls back to the normal
   # rotation pool. Custom domains (Google Workspace, Office 365, Yahoo
-  # Business) are learned from MX records during the Address check.
+  # Business) are learned from MX records during the Address check, and can
+  # also be assigned explicitly under custom_domains.
   provider_groups:
     gmail: []
     yahoo: []
     outlook: []
+    custom_domains: {}
+  # custom_domains:
+  #   gmail: ["mycompany.com"]
+  #   outlook: ["partner.org"]
   # domain_overrides:
   #   - domain: "gmail.com"
   #     relay_ids: ["relay_node_1"]

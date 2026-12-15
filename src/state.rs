@@ -105,6 +105,14 @@ impl AppState {
             return None;
         }
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(provider) = self
+            .config()
+            .routing
+            .provider_groups
+            .provider_for_domain(&domain)
+        {
+            return Some(provider.to_string());
+        }
         if let Some(provider) = crate::provider::provider_from_domain(&domain) {
             return Some(provider.to_string());
         }

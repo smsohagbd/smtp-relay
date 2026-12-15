@@ -206,6 +206,9 @@ pub struct ProviderGroups {
     pub gmail: Vec<String>,
     pub yahoo: Vec<String>,
     pub outlook: Vec<String>,
+    /// Explicit recipient domains routed to a provider group, keyed by
+    /// provider (`gmail` / `yahoo` / `outlook`).
+    pub custom_domains: BTreeMap<String, Vec<String>>,
 }
 
 impl ProviderGroups {
@@ -224,6 +227,26 @@ impl ProviderGroups {
             || self.outlook.iter().any(|entry| entry == id)
     }
 
+    pub fn provider_for_domain(&self, domain: &str) -> Option<&'static str> {
+        let needle = normalize_provider_domain(domain);
+        if needle.is_empty() {
+            return None;
+        }
+        for (provider, domains) in &self.custom_domains {
+            let Some(key) = crate::provider::normalize_provider_key(provider) else {
+                continue;
+            };
+            if domains.iter().any(|entry| {
+                let entry = normalize_provider_domain(entry);
+                !entry.is_empty()
+                    && (needle == entry || needle.ends_with(&format!(".{entry}")))
+            }) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
     pub fn normalize(&mut self) {
         for list in [&mut self.gmail, &mut self.yahoo, &mut self.outlook] {
             let mut cleaned = Vec::new();
@@ -235,7 +258,32 @@ impl ProviderGroups {
             }
             *list = cleaned;
         }
+
+        let mut domains = BTreeMap::new();
+        for (provider, entries) in std::mem::take(&mut self.custom_domains) {
+            let Some(key) = crate::provider::normalize_provider_key(&provider) else {
+                continue;
+            };
+            let list = domains
+                .entry(key.to_string())
+                .or_insert_with(Vec::<String>::new);
+            for entry in entries {
+                let domain = normalize_provider_domain(&entry);
+                if !domain.is_empty() && !list.iter().any(|existing| existing == &domain) {
+                    list.push(domain);
+                }
+            }
+        }
+        self.custom_domains = domains;
     }
+}
+
+fn normalize_provider_domain(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches('@')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1579,6 +1627,21 @@ impl Config {
             }
         }
 
+        for (provider, domains) in &self.routing.provider_groups.custom_domains {
+            if crate::provider::normalize_provider_key(provider).is_none() {
+                return Err(invalid(format!(
+                    "routing.provider_groups.custom_domains has unknown provider `{provider}`"
+                )));
+            }
+            for domain in domains {
+                if normalize_provider_domain(domain).is_empty() {
+                    return Err(invalid(format!(
+                        "routing.provider_groups.custom_domains.{provider} contains an empty domain"
+                    )));
+                }
+            }
+        }
+
         if self.queue.enabled {
             if self.queue.workers == 0 {
                 return Err(invalid("queue.workers must be at least 1".to_string()));
@@ -1744,6 +1807,27 @@ mod tests {
             relay_ids: vec!["missing".to_string()],
         });
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn provider_groups_support_custom_domain_mappings() {
+        let mut groups = ProviderGroups {
+            custom_domains: BTreeMap::from([
+                ("yahoo".to_string(), vec!["@Example.COM.".to_string()]),
+                ("Gmail".to_string(), vec!["workspace.test".to_string()]),
+            ]),
+            ..Default::default()
+        };
+        groups.normalize();
+        assert_eq!(
+            groups.provider_for_domain("sub.workspace.test"),
+            Some(crate::provider::GMAIL)
+        );
+        assert_eq!(
+            groups.provider_for_domain("example.com"),
+            Some(crate::provider::YAHOO)
+        );
+        assert_eq!(groups.provider_for_domain("other.test"), None);
     }
 
     #[test]

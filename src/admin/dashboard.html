@@ -370,8 +370,8 @@
           <strong>Yahoo / AOL</strong> and <strong>Outlook / Hotmail / Office 365</strong>
           recipients. A relay can belong to more than one group. Relays listed here are
           excluded from the normal rotation pool and only used for their group; a provider
-          with no relays falls back to the normal rotation pool. Custom domains are learned
-          from MX records during Address check.
+          with a configured group uses only its group relays. Custom domains are learned
+          from MX records during Address check, or you can add them explicitly below.
         </p>
         <div id="provider-groups-editor"></div>
         <div id="provider-groups-learned" style="margin-top:14px"></div>
@@ -1532,12 +1532,12 @@ $("btn-save-rotation").onclick = async () => {
 };
 
 // --- provider groups ---------------------------------------------------------
-let providerGroupsState = { groups: { gmail: [], yahoo: [], outlook: [] }, relays: [], learned: {} };
+let providerGroupsState = { groups: { gmail: [], yahoo: [], outlook: [], custom_domains: {} }, relays: [], learned: {} };
 
 function renderProviderGroups() {
   const editor = $("provider-groups-editor");
   if (!editor) return;
-  const groups = providerGroupsState.groups || { gmail: [], yahoo: [], outlook: [] };
+  const groups = providerGroupsState.groups || { gmail: [], yahoo: [], outlook: [], custom_domains: {} };
   const relays = providerGroupsState.relays || [];
   const defs = [
     { key: "gmail", title: "Gmail / Google Workspace" },
@@ -1546,6 +1546,7 @@ function renderProviderGroups() {
   ];
   editor.innerHTML = defs.map((def) => {
     const selected = new Set(groups[def.key] || []);
+    const custom = (((groups.custom_domains || {})[def.key]) || []).join(", ");
     const options = relays.length
       ? relays.map((relay) => {
           const checked = selected.has(relay.id) ? " checked" : "";
@@ -1560,6 +1561,10 @@ function renderProviderGroups() {
     return `<div class="template-card" style="margin-bottom:12px">
       <strong style="display:block;margin-bottom:6px">${def.title}</strong>
       ${options}
+      <div style="margin-top:8px">
+        <label style="display:block;margin-bottom:4px;font-weight:600;font-size:12px">Custom domains</label>
+        <input type="text" data-pg-domains="${def.key}" value="${escapeHtml(custom)}" placeholder="company.com, school.edu" style="width:100%">
+      </div>
     </div>`;
   }).join("");
   $("btn-save-provider-groups").disabled = !providerGroupsWritable;
@@ -1581,7 +1586,7 @@ async function loadProviderGroups() {
   try {
     const payload = await api("/api/provider-groups");
     providerGroupsState = {
-      groups: payload.groups || { gmail: [], yahoo: [], outlook: [] },
+      groups: payload.groups || { gmail: [], yahoo: [], outlook: [], custom_domains: {} },
       relays: payload.relays || [],
       learned: payload.learned || {},
     };
@@ -1595,9 +1600,16 @@ async function loadProviderGroups() {
 
 $("btn-save-provider-groups").onclick = async () => {
   $("provider-groups-error").textContent = "";
-  const groups = { gmail: [], yahoo: [], outlook: [] };
+  const groups = { gmail: [], yahoo: [], outlook: [], custom_domains: {} };
   document.querySelectorAll("#provider-groups-editor input[data-pg-provider]").forEach((checkbox) => {
     if (checkbox.checked) groups[checkbox.dataset.pgProvider].push(checkbox.dataset.pgRelay);
+  });
+  document.querySelectorAll("#provider-groups-editor input[data-pg-domains]").forEach((input) => {
+    const domains = input.value
+      .split(/[\s,;]+/)
+      .map((entry) => entry.trim().replace(/^@/, "").replace(/\.$/, "").toLowerCase())
+      .filter(Boolean);
+    if (domains.length) groups.custom_domains[input.dataset.pgDomains] = domains;
   });
   try {
     const result = await api("/api/provider-groups", {

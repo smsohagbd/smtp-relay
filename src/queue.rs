@@ -225,10 +225,15 @@ impl Queue {
         let now = Utc::now().timestamp_millis();
         let mut inner = self.lock();
 
-        let key = match inner.scheduled.keys().next().copied() {
-            Some(key) if key.0 <= now => key,
-            _ => return None,
-        };
+        let key = inner
+            .scheduled
+            .range(..=(now, u64::MAX))
+            .max_by(|(left_key, left), (right_key, right)| {
+                left.received_at
+                    .cmp(&right.received_at)
+                    .then_with(|| left_key.1.cmp(&right_key.1))
+            })
+            .map(|(key, _)| *key)?;
 
         let message = inner.scheduled.remove(&key)?;
         inner.by_id.remove(&message.id);
@@ -571,6 +576,21 @@ mod tests {
 
         assert_eq!(queue.take_due().unwrap().id, "first");
         assert_eq!(queue.take_due().unwrap().id, "second");
+    }
+
+    #[test]
+    fn newest_due_message_is_taken_first() {
+        let queue = memory_queue(10);
+        let mut older = message("older");
+        older.received_at = Utc::now() - chrono::Duration::seconds(5);
+        let mut newer = message("newer");
+        newer.received_at = Utc::now();
+
+        queue.enqueue(older).unwrap();
+        queue.enqueue(newer).unwrap();
+
+        assert_eq!(queue.take_due().unwrap().id, "newer");
+        assert_eq!(queue.take_due().unwrap().id, "older");
     }
 
     #[test]

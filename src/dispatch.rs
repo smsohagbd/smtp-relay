@@ -139,9 +139,9 @@ pub async fn submit(state: &Arc<AppState>, inbound: InboundMessage) -> SubmitOut
             AttemptOutcome::Delivered { relay_id, response, .. } => {
                 SubmitOutcome::Delivered { relay_id, response }
             }
-            AttemptOutcome::Deferred { error, .. } => {
+            AttemptOutcome::Deferred { error, quota } => {
                 message.last_error = Some(error);
-                schedule_retry(state, message)
+                schedule_retry(state, message, quota)
             }
             AttemptOutcome::Failed { error } => SubmitOutcome::Rejected {
                 code: 550,
@@ -187,10 +187,26 @@ fn enqueue(state: &Arc<AppState>, message: QueuedMessage) -> SubmitOutcome {
     }
 }
 
+fn quota_retry_delay(state: &Arc<AppState>, config: &crate::config::Config) -> Duration {
+    state
+        .pool()
+        .earliest_quota_retry()
+        .unwrap_or_else(|| Duration::from_secs(config.queue.initial_backoff_seconds.max(1)))
+}
+
 /// Requeues after a failed inline attempt (hybrid mode).
-fn schedule_retry(state: &Arc<AppState>, mut message: QueuedMessage) -> SubmitOutcome {
+fn schedule_retry(
+    state: &Arc<AppState>,
+    mut message: QueuedMessage,
+    quota: bool,
+) -> SubmitOutcome {
     let config = state.config();
-    let delay = config.queue.backoff_for(message.attempts.max(1));
+    let delay = if quota {
+        message.attempts = message.attempts.saturating_sub(1);
+        quota_retry_delay(state, &config)
+    } else {
+        config.queue.backoff_for(message.attempts.max(1))
+    };
     message.next_attempt_at = chrono::Utc::now()
         + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(60));
 
@@ -640,7 +656,12 @@ pub async fn run_queue_worker(state: Arc<AppState>, worker: usize) {
                         }),
                     );
                 } else {
-                    let delay = config.queue.backoff_for(message.attempts);
+                    let delay = if quota {
+                        message.attempts = message.attempts.saturating_sub(1);
+                        quota_retry_delay(&state, &config)
+                    } else {
+                        config.queue.backoff_for(message.attempts)
+                    };
                     tracing::info!(
                         %id,
                         attempts = message.attempts,

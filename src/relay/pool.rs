@@ -386,18 +386,71 @@ impl RelayRuntime {
     }
 
     pub fn quota_paused(&self) -> bool {
+        self.quota_pause_remaining().is_some()
+    }
+
+    pub fn quota_pause_remaining(&self) -> Option<Duration> {
         let mut guard = match self.quota_paused_until.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         match *guard {
-            Some(deadline) if Instant::now() < deadline => true,
-            Some(_) => {
-                *guard = None;
-                false
+            Some(deadline) => {
+                let now = Instant::now();
+                if now < deadline {
+                    Some(deadline - now)
+                } else {
+                    *guard = None;
+                    None
+                }
             }
-            None => false,
+            None => None,
         }
+    }
+
+    /// How long until this relay's quota window / upstream pause clears.
+    pub fn quota_retry_after(&self) -> Option<Duration> {
+        let now = Utc::now().timestamp();
+        let mut usage = self.usage();
+        usage.roll(now);
+
+        let mut window = None;
+        if self
+            .config
+            .max_per_minute
+            .map(|limit| usage.minute_count >= limit)
+            .unwrap_or(false)
+        {
+            window = Some(Duration::from_secs((60 - now.rem_euclid(60)) as u64));
+        }
+        if self
+            .config
+            .max_per_hour
+            .map(|limit| usage.hour_count >= limit)
+            .unwrap_or(false)
+        {
+            let wait = Duration::from_secs((3_600 - now.rem_euclid(3_600)) as u64);
+            window = Some(window.map(|existing| existing.max(wait)).unwrap_or(wait));
+        }
+        if self
+            .config
+            .max_per_day
+            .map(|limit| usage.day_count >= limit)
+            .unwrap_or(false)
+        {
+            let wait = Duration::from_secs((86_400 - now.rem_euclid(86_400)) as u64);
+            window = Some(window.map(|existing| existing.max(wait)).unwrap_or(wait));
+        }
+        drop(usage);
+
+        let paused = self.quota_pause_remaining();
+        let wait = match (window, paused) {
+            (Some(window), Some(paused)) => Some(window.max(paused)),
+            (Some(window), None) => Some(window),
+            (None, Some(paused)) => Some(paused),
+            (None, None) => None,
+        };
+        wait.map(|wait| wait.max(Duration::from_secs(1)))
     }
 
     /// Records an upstream quota rejection without tripping the circuit
@@ -843,6 +896,14 @@ impl Pool {
 
     pub fn eligible_count(&self) -> usize {
         self.relays.iter().filter(|relay| relay.is_eligible()).count()
+    }
+
+    pub fn earliest_quota_retry(&self) -> Option<Duration> {
+        self.relays
+            .iter()
+            .filter(|relay| relay.is_active())
+            .filter_map(|relay| relay.quota_retry_after())
+            .min()
     }
 
     pub fn healthy_count(&self) -> usize {
