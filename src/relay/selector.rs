@@ -270,16 +270,19 @@ fn relay_provider_allowed(
 ) -> bool {
     let groups = &pool.routing.provider_groups;
     let id = relay.id();
-    let in_any = groups.contains_relay(id);
+    if groups.is_all(id) {
+        return true;
+    }
+    let is_exclusive = groups.is_exclusive(id);
     match recipient_provider {
         Some(provider) => {
             let group = groups.for_provider(provider);
             if !group.is_empty() {
                 return group.iter().any(|entry| entry == id);
             }
-            !in_any
+            !is_exclusive
         }
-        None => !in_any,
+        None => !is_exclusive,
     }
 }
 
@@ -288,15 +291,15 @@ fn provider_group_allowed_positions(
     request: &RouteRequest<'_>,
 ) -> Option<Vec<usize>> {
     let provider = request.recipient_provider?;
-    let ids = pool.routing.provider_groups.for_provider(provider);
-    if ids.is_empty() {
+    let groups = &pool.routing.provider_groups;
+    if groups.for_provider(provider).is_empty() {
         return None;
     }
     Some(
         pool.relays()
             .iter()
             .enumerate()
-            .filter(|(_, relay)| ids.iter().any(|id| id == relay.id()))
+            .filter(|(_, relay)| groups.allows_provider(provider, relay.id()))
             .map(|(position, _)| position)
             .collect(),
     )
@@ -307,14 +310,14 @@ fn provider_group_candidates(
     provider: &str,
     request: &RouteRequest<'_>,
 ) -> Vec<usize> {
-    let ids = pool.routing.provider_groups.for_provider(provider);
-    if ids.is_empty() {
+    let groups = &pool.routing.provider_groups;
+    if groups.for_provider(provider).is_empty() {
         return Vec::new();
     }
     pool.relays()
         .iter()
         .enumerate()
-        .filter(|(_, relay)| ids.iter().any(|id| id == relay.id()))
+        .filter(|(_, relay)| groups.allows_provider(provider, relay.id()))
         .filter(|(_, relay)| relay.is_eligible())
         .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
         .map(|(position, _)| position)
@@ -322,10 +325,11 @@ fn provider_group_candidates(
 }
 
 /// General pool candidates, honouring address-specific provider groups.
-/// Relays assigned to any provider group are never returned to a recipient
-/// that does not belong to that group. A provider with a non-empty group is
-/// strict: if none of its relays are eligible, the message waits instead of
-/// spilling over to ungrouped relays.
+/// Relays assigned only to specific provider groups are never returned to a
+/// recipient that does not belong to that group. Relays in `all` stay in the
+/// general pool and also serve every provider group. A provider with a
+/// non-empty group is strict: if none of its relays (including `all`) are
+/// eligible, the message waits instead of spilling over to ungrouped relays.
 fn general_candidates(pool: &Pool, request: &RouteRequest<'_>) -> Vec<usize> {
     if let Some(provider) = request.recipient_provider {
         if !pool.routing.provider_groups.for_provider(provider).is_empty() {
@@ -340,7 +344,7 @@ fn general_candidates(pool: &Pool, request: &RouteRequest<'_>) -> Vec<usize> {
         .filter(|(_, relay)| {
             relay.config.in_rotation_pool
                 && !relay_is_dedicated(pool, relay)
-                && !pool.routing.provider_groups.contains_relay(relay.id())
+                && !pool.routing.provider_groups.is_exclusive(relay.id())
         })
         .filter(|(_, relay)| relay.is_eligible())
         .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
@@ -355,7 +359,7 @@ fn general_candidates(pool: &Pool, request: &RouteRequest<'_>) -> Vec<usize> {
         .enumerate()
         .filter(|(_, relay)| relay.is_eligible())
         .filter(|(_, relay)| !request.exclude.iter().any(|id| id == relay.id()))
-        .filter(|(_, relay)| !pool.routing.provider_groups.contains_relay(relay.id()))
+        .filter(|(_, relay)| !pool.routing.provider_groups.is_exclusive(relay.id()))
         .map(|(position, _)| position)
         .collect()
 }
@@ -389,7 +393,7 @@ fn no_route_quota_blocked(pool: &Pool, request: &RouteRequest<'_>) -> bool {
         .relays()
         .iter()
         .enumerate()
-        .filter(|(_, relay)| !pool.routing.provider_groups.contains_relay(relay.id()))
+        .filter(|(_, relay)| !pool.routing.provider_groups.is_exclusive(relay.id()))
         .map(|(position, _)| position);
     quota_blocked_among(pool, request, positions)
 }
@@ -1164,5 +1168,87 @@ mod tests {
             let route = select(&pool, &request(&recipients, &exclude)).unwrap();
             assert_eq!(route.relay.id(), "normal_relay");
         }
+    }
+
+    #[test]
+    fn all_provider_group_sends_to_every_provider_and_normal_pool() {
+        let all_relay = relay("all_relay", 1, 100);
+        let gmail_relay = relay("gmail_relay", 1, 100);
+        let yahoo_relay = relay("yahoo_relay", 1, 100);
+        let routing = RoutingConfig {
+            provider_groups: crate::config::ProviderGroups {
+                all: vec!["all_relay".into()],
+                gmail: vec!["gmail_relay".into()],
+                yahoo: vec!["yahoo_relay".into()],
+                outlook: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pool = pool_with(vec![all_relay, gmail_relay, yahoo_relay], routing);
+        let recipients = vec!["lead@example.org".to_string()];
+        let exclude: Vec<String> = Vec::new();
+
+        let gmail: std::collections::HashSet<String> = (0..20)
+            .map(|_| {
+                let req = RouteRequest {
+                    recipient_provider: Some("gmail"),
+                    ..request(&recipients, &exclude)
+                };
+                select(&pool, &req).unwrap().relay.id().to_string()
+            })
+            .collect();
+        assert!(gmail.contains("all_relay"), "{gmail:?}");
+        assert!(gmail.contains("gmail_relay"), "{gmail:?}");
+        assert!(!gmail.contains("yahoo_relay"), "{gmail:?}");
+
+        let yahoo: std::collections::HashSet<String> = (0..20)
+            .map(|_| {
+                let req = RouteRequest {
+                    recipient_provider: Some("yahoo"),
+                    ..request(&recipients, &exclude)
+                };
+                select(&pool, &req).unwrap().relay.id().to_string()
+            })
+            .collect();
+        assert!(yahoo.contains("all_relay"), "{yahoo:?}");
+        assert!(yahoo.contains("yahoo_relay"), "{yahoo:?}");
+        assert!(!yahoo.contains("gmail_relay"), "{yahoo:?}");
+
+        for provider in [Some("outlook"), None] {
+            for _ in 0..5 {
+                let req = RouteRequest {
+                    recipient_provider: provider,
+                    ..request(&recipients, &exclude)
+                };
+                assert_eq!(select(&pool, &req).unwrap().relay.id(), "all_relay");
+            }
+        }
+    }
+
+    #[test]
+    fn all_provider_group_prevents_exclusivity_when_also_in_specific_group() {
+        let mut all_and_gmail = relay("all_and_gmail", 1, 100);
+        all_and_gmail.max_per_minute = Some(1);
+        let routing = RoutingConfig {
+            provider_groups: crate::config::ProviderGroups {
+                all: vec!["all_and_gmail".into()],
+                gmail: vec!["all_and_gmail".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pool = pool_with(vec![all_and_gmail], routing);
+        let recipients = vec!["lead@example.org".to_string()];
+        let exclude: Vec<String> = Vec::new();
+        assert_eq!(
+            select(&pool, &request(&recipients, &exclude))
+                .unwrap()
+                .relay
+                .id(),
+            "all_and_gmail"
+        );
+        let percentages = pool.weight_percentages();
+        assert_eq!(percentages.get("all_and_gmail").copied(), Some(100.0));
     }
 }

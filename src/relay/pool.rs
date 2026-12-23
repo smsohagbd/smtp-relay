@@ -979,7 +979,7 @@ impl Pool {
                 relay.is_active()
                     && relay.config.in_rotation_pool
                     && relay.config.smtp_detail_id.is_none()
-                    && !self.routing.provider_groups.contains_relay(relay.id())
+                    && !self.routing.provider_groups.is_exclusive(relay.id())
             })
             .map(|relay| relay.config.weight as u64)
             .sum();
@@ -990,7 +990,7 @@ impl Pool {
                 let in_pool = relay.is_active()
                     && relay.config.in_rotation_pool
                     && relay.config.smtp_detail_id.is_none()
-                    && !self.routing.provider_groups.contains_relay(relay.id());
+                    && !self.routing.provider_groups.is_exclusive(relay.id());
                 let percent = if !in_pool || total == 0 {
                     0.0
                 } else {

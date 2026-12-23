@@ -1746,6 +1746,7 @@ fn provider_groups_put(state: &Arc<AppState>, request: &Request) -> Response {
     }) {
         Ok(_) => {
             tracing::info!(
+                all = incoming.all.len(),
                 gmail = incoming.gmail.len(),
                 yahoo = incoming.yahoo.len(),
                 outlook = incoming.outlook.len(),

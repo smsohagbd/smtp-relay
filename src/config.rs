@@ -180,10 +180,10 @@ pub struct RoutingConfig {
     pub max_attempts_per_message: usize,
     /// Force specific recipient domains onto specific relays.
     pub domain_overrides: Vec<DomainOverride>,
-    /// Address-specific relay groups (Gmail / Yahoo / Outlook). Relays listed
-    /// in any group are excluded from the general rotation pool and only send
-    /// to addresses of the matching provider. A provider with no group falls
-    /// back to the general pool.
+    /// Address-specific relay groups (All / Gmail / Yahoo / Outlook). Relays
+    /// listed only in specific groups are excluded from the general rotation
+    /// pool and only send to matching providers. Relays listed in `all` stay
+    /// in the general pool and also send to every provider group.
     pub provider_groups: ProviderGroups,
 }
 
@@ -203,6 +203,7 @@ impl Default for RoutingConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderGroups {
+    pub all: Vec<String>,
     pub gmail: Vec<String>,
     pub yahoo: Vec<String>,
     pub outlook: Vec<String>,
@@ -221,10 +222,19 @@ impl ProviderGroups {
         }
     }
 
-    pub fn contains_relay(&self, id: &str) -> bool {
-        self.gmail.iter().any(|entry| entry == id)
-            || self.yahoo.iter().any(|entry| entry == id)
-            || self.outlook.iter().any(|entry| entry == id)
+    pub fn is_all(&self, id: &str) -> bool {
+        self.all.iter().any(|entry| entry == id)
+    }
+
+    pub fn allows_provider(&self, provider: &str, id: &str) -> bool {
+        self.is_all(id) || self.for_provider(provider).iter().any(|entry| entry == id)
+    }
+
+    pub fn is_exclusive(&self, id: &str) -> bool {
+        !self.is_all(id)
+            && (self.gmail.iter().any(|entry| entry == id)
+                || self.yahoo.iter().any(|entry| entry == id)
+                || self.outlook.iter().any(|entry| entry == id))
     }
 
     pub fn provider_for_domain(&self, domain: &str) -> Option<&'static str> {
@@ -248,7 +258,12 @@ impl ProviderGroups {
     }
 
     pub fn normalize(&mut self) {
-        for list in [&mut self.gmail, &mut self.yahoo, &mut self.outlook] {
+        for list in [
+            &mut self.all,
+            &mut self.gmail,
+            &mut self.yahoo,
+            &mut self.outlook,
+        ] {
             let mut cleaned = Vec::new();
             for id in list.drain(..) {
                 let id = id.trim().to_string();
@@ -1614,6 +1629,7 @@ impl Config {
         }
 
         for (provider, ids) in [
+            ("all", &self.routing.provider_groups.all),
             ("gmail", &self.routing.provider_groups.gmail),
             ("yahoo", &self.routing.provider_groups.yahoo),
             ("outlook", &self.routing.provider_groups.outlook),
@@ -1836,6 +1852,11 @@ mod tests {
         config.routing.provider_groups.gmail.push("missing".to_string());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("provider_groups.gmail"), "{err}");
+
+        let mut config = base_config();
+        config.routing.provider_groups.all.push("missing".to_string());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("provider_groups.all"), "{err}");
     }
 
     #[test]
